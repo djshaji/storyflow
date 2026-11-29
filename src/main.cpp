@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,13 @@ std::string journal_path() {
     return path;
 }
 
+std::string settings_path() {
+    auto* filename = g_build_filename(g_get_user_config_dir(), "storyflow", "settings.ini", nullptr);
+    std::string path(filename);
+    g_free(filename);
+    return path;
+}
+
 struct Snapshot {
     Document document;
     int anchor;
@@ -45,7 +53,9 @@ struct Snapshot {
 struct Editor {
     GtkWidget* window = nullptr;
     GtkWidget* view = nullptr;
+    GtkCssProvider* editor_css = gtk_css_provider_new();
     GtkHeaderBar* header = nullptr;
+    GtkLabel* sentence_status = nullptr;
     GtkTextBuffer* buffer = nullptr;
     GtkWidget* bold_button = nullptr;
     GtkWidget* italic_button = nullptr;
@@ -60,7 +70,9 @@ struct Editor {
     WordCompleter predictor{word_frequencies};
     PhraseCompleter phrases{phrase_transitions};
     std::string suggestion;
+    bool sentence_suggestion = false;
     SentenceClient sentence_client;
+    bool show_model_response = false;
     GCancellable* sentence_request = nullptr;
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
     std::uint64_t sentence_generation = 0;
@@ -71,6 +83,7 @@ struct Editor {
     std::uint64_t saved_revision = 0;
     std::uint64_t next_revision = 0;
     bool restoring = false;
+    bool accepting_suggestion = false;
     bool in_action = false;
     bool updating_buttons = false;
     bool pending_format = false;
@@ -97,10 +110,16 @@ struct Editor {
     }
 
     ~Editor() {
+        g_object_unref(editor_css);
         lifetime.reset();
         if (sentence_request)
             g_cancellable_cancel(sentence_request);
         g_clear_object(&sentence_request);
+    }
+
+    void set_sentence_status(const char* status) {
+        const auto text = std::string("Local AI · ") + status;
+        gtk_label_set_text(sentence_status, text.c_str());
     }
 
     void cancel_sentence() {
@@ -108,7 +127,7 @@ struct Editor {
         if (sentence_request)
             g_cancellable_cancel(sentence_request);
         g_clear_object(&sentence_request);
-        gtk_header_bar_set_subtitle(header, nullptr);
+        set_sentence_status("Idle");
     }
 
     void request_sentence() {
@@ -116,22 +135,20 @@ struct Editor {
         set_suggestion({});
         auto end = cursor();
         if (gtk_text_buffer_get_has_selection(buffer) || !gtk_text_iter_ends_line(&end)) {
-            gtk_header_bar_set_subtitle(header, "Place the caret at the end of a line");
+            set_sentence_status("Place the caret at the end of a line");
             return;
         }
         auto start = end;
-        gtk_text_iter_backward_chars(&start, 4096);
+        gtk_text_iter_backward_sentence_starts(&start, 2);
+        auto limit = end;
+        gtk_text_iter_backward_chars(&limit, 4096);
+        if (gtk_text_iter_compare(&start, &limit) < 0)
+            start = limit;
         gchar* raw = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
         std::string prompt(raw);
         g_free(raw);
-        const auto current_paragraph = prompt.rfind("\n\n");
-        if (current_paragraph != std::string::npos && current_paragraph > 0) {
-            const auto earlier_paragraph = prompt.rfind("\n\n", current_paragraph - 1);
-            if (earlier_paragraph != std::string::npos)
-                prompt.erase(0, earlier_paragraph + 2);
-        }
         if (prompt.find_last_not_of(" \t\r\n") == std::string::npos) {
-            gtk_header_bar_set_subtitle(header, "Write some text first");
+            set_sentence_status("Write some text first");
             return;
         }
         auto previous = end;
@@ -139,17 +156,17 @@ struct Editor {
                                  g_unichar_isspace(gtk_text_iter_get_char(&previous));
         sentence_request = g_cancellable_new();
         const auto generation = sentence_generation;
-        gtk_header_bar_set_subtitle(header, "Generating sentence…");
-        sentence_client.request(sentence_port, prompt, sentence_request,
+        set_sentence_status("Generating…");
+        sentence_client.request(sentence_port, prompt, sentence_request, show_model_response,
             [this, alive = std::weak_ptr<int>(lifetime), generation, after_space]
             (std::string sentence, const std::string& error) {
                 if (alive.expired() || generation != sentence_generation)
                     return;
                 g_clear_object(&sentence_request);
-                gtk_header_bar_set_subtitle(header, error.empty() ? nullptr : error.c_str());
                 if (after_space && !sentence.empty())
                     sentence.erase(0, sentence.find_first_not_of(" \t"));
-                set_suggestion(std::move(sentence));
+                set_sentence_status(error.empty() ? "Suggestion ready" : error.c_str());
+                set_suggestion(std::move(sentence), error.empty());
             });
     }
 
@@ -225,8 +242,9 @@ struct Editor {
         updating_buttons = false;
     }
 
-    void set_suggestion(std::string value) {
+    void set_suggestion(std::string value, bool from_sentence = false) {
         suggestion = std::move(value);
+        sentence_suggestion = from_sentence && !suggestion.empty();
         gtk_widget_queue_draw(view);
     }
 
@@ -370,6 +388,35 @@ struct Editor {
         gtk_widget_grab_focus(view);
     }
 
+    void capitalize_after_period(GtkTextIter* position, const gchar* text, gint bytes) {
+        if (restoring || !in_action || accepting_suggestion || bytes <= 0 || bytes > 4 ||
+            g_utf8_strlen(text, bytes) != 1)
+            return;
+
+        const gunichar letter = g_utf8_get_char(text);
+        if (!g_unichar_islower(letter))
+            return;
+
+        auto previous = *position;
+        if (!gtk_text_iter_backward_char(&previous) ||
+            !g_unichar_isspace(gtk_text_iter_get_char(&previous)))
+            return;
+        do {
+            if (!gtk_text_iter_backward_char(&previous))
+                return;
+        } while (g_unichar_isspace(gtk_text_iter_get_char(&previous)));
+        if (gtk_text_iter_get_char(&previous) != '.')
+            return;
+
+        const gunichar uppercase = g_unichar_toupper(letter);
+        if (uppercase == letter)
+            return;
+        gchar capitalized[6];
+        const int length = g_unichar_to_utf8(uppercase, capitalized);
+        g_signal_stop_emission_by_name(buffer, "insert-text");
+        gtk_text_buffer_insert(buffer, position, capitalized, length);
+    }
+
     void style_insert(GtkTextIter* end, const gchar* text, gint bytes) {
         if (restoring || !pending_format)
             return;
@@ -386,10 +433,11 @@ struct Editor {
     }
 
     void accept(bool word_only) {
+        const bool from_sentence = sentence_suggestion;
         auto accepted = suggestion;
         std::string remainder;
         if (word_only) {
-            const auto boundary = accepted.find(' ', accepted.find_first_not_of(' '));
+            const auto boundary = accepted.find_first_of(" \t\r\n", accepted.find_first_not_of(" \t\r\n"));
             if (boundary != std::string::npos) {
                 remainder = accepted.substr(boundary);
                 accepted.erase(boundary);
@@ -404,7 +452,9 @@ struct Editor {
 
         gtk_text_buffer_begin_user_action(buffer);
         GtkTextIter end = position;
+        accepting_suggestion = true;
         gtk_text_buffer_insert(buffer, &end, accepted.c_str(), -1);
+        accepting_suggestion = false;
         GtkTextIter start;
         gtk_text_buffer_get_iter_at_offset(buffer, &start, offset);
         gtk_text_buffer_remove_tag_by_name(buffer, "bold", &start, &end);
@@ -414,7 +464,9 @@ struct Editor {
         if (italic)
             gtk_text_buffer_apply_tag_by_name(buffer, "italic", &start, &end);
         gtk_text_buffer_end_user_action(buffer);
-        set_suggestion(std::move(remainder));
+        set_suggestion(std::move(remainder), from_sentence);
+        if (sentence_suggestion)
+            set_sentence_status("Suggestion ready");
     }
 
     void show_error(const char* heading, const char* detail) {
@@ -423,6 +475,165 @@ struct Editor {
         gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", detail);
         gtk_dialog_run(GTK_DIALOG(dialog));
         gtk_widget_destroy(dialog);
+    }
+
+    void apply_appearance(GKeyFile* settings) {
+        std::string css = "textview {";
+        auto* value = g_key_file_get_string(settings, "Editor", "Font", nullptr);
+        if (value && g_utf8_validate(value, -1, nullptr)) {
+            auto* font = pango_font_description_from_string(value);
+            const char* family = pango_font_description_get_family(font);
+            const int size = pango_font_description_get_size(font);
+            if (family && *family && size > 0) {
+                css += "font-family: \"";
+                for (const char* character = family; *character; ++character) {
+                    if (*character == '"' || *character == '\\')
+                        css += '\\';
+                    css += g_ascii_iscntrl(*character) ? ' ' : *character;
+                }
+                char number[G_ASCII_DTOSTR_BUF_SIZE];
+                g_ascii_dtostr(number, sizeof(number), static_cast<double>(size) / PANGO_SCALE);
+                css += std::string("\"; font-size: ") + number +
+                       (pango_font_description_get_size_is_absolute(font) ? "px;" : "pt;");
+            }
+            pango_font_description_free(font);
+        }
+        g_free(value);
+        std::string text_css;
+
+        for (const auto& [key, property] : std::array<std::pair<const char*, const char*>, 2>{{
+                 {"TextColor", "color"}, {"BackgroundColor", "background-color"}}}) {
+            auto* color = g_key_file_get_string(settings, "Editor", key, nullptr);
+            GdkRGBA rgba;
+            if (color && gdk_rgba_parse(&rgba, color)) {
+                auto* canonical = gdk_rgba_to_string(&rgba);
+                const auto declaration = std::string(property) + ": " + canonical + ";";
+                text_css += declaration;
+                if (std::string_view(key) == "TextColor")
+                    css += declaration;
+                g_free(canonical);
+            }
+            g_free(color);
+        }
+
+        css += "} textview text {" + text_css;
+        auto* image = g_key_file_get_string(settings, "Editor", "BackgroundImage", nullptr);
+        if (image && gdk_pixbuf_get_file_info(image, nullptr, nullptr)) {
+            auto* uri = g_filename_to_uri(image, nullptr, nullptr);
+            if (uri) {
+                css += std::string("background-image: url(\"") + uri +
+                       "\"); background-position: center; background-repeat: no-repeat;"
+                       "background-size: cover;";
+                g_free(uri);
+            }
+        }
+        g_free(image);
+        css += "}";
+        gtk_css_provider_load_from_data(editor_css, css.c_str(), -1, nullptr);
+    }
+
+    void show_settings() {
+        const auto path = settings_path();
+        auto* settings = g_key_file_new();
+        g_key_file_load_from_file(settings, path.c_str(), G_KEY_FILE_NONE, nullptr);
+        auto* dialog = gtk_dialog_new_with_buttons("Editor Settings", GTK_WINDOW(window),
+            GTK_DIALOG_MODAL, "_Cancel", GTK_RESPONSE_CANCEL, "_Apply", GTK_RESPONSE_APPLY, nullptr);
+        gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_APPLY);
+
+        auto* grid = gtk_grid_new();
+        gtk_grid_set_row_spacing(GTK_GRID(grid), 12);
+        gtk_grid_set_column_spacing(GTK_GRID(grid), 16);
+        gtk_container_set_border_width(GTK_CONTAINER(grid), 16);
+        gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), grid);
+
+        const auto add_row = [&](const char* title, GtkWidget* control, int row) {
+            auto* label = gtk_label_new(title);
+            gtk_label_set_xalign(GTK_LABEL(label), 0);
+            gtk_label_set_mnemonic_widget(GTK_LABEL(label), control);
+            gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
+            gtk_widget_set_hexpand(control, TRUE);
+            gtk_widget_set_halign(control, GTK_ALIGN_FILL);
+            gtk_grid_attach(GTK_GRID(grid), control, 1, row, 1, 1);
+        };
+
+        auto* font = gtk_font_button_new();
+        auto* chooser = GTK_FONT_CHOOSER(font);
+        gtk_font_chooser_set_level(chooser, static_cast<GtkFontChooserLevel>(
+            GTK_FONT_CHOOSER_LEVEL_FAMILY | GTK_FONT_CHOOSER_LEVEL_SIZE));
+        auto* saved_font = g_key_file_get_string(settings, "Editor", "Font", nullptr);
+        if (saved_font && g_utf8_validate(saved_font, -1, nullptr))
+            gtk_font_chooser_set_font(chooser, saved_font);
+        g_free(saved_font);
+        add_row("Font family and size", font, 0);
+
+        const auto color_button = [&](const char* key, const char* theme_color, const char* fallback) {
+            GdkRGBA rgba;
+            gdk_rgba_parse(&rgba, fallback);
+            gtk_style_context_lookup_color(gtk_widget_get_style_context(view), theme_color, &rgba);
+            auto* saved = g_key_file_get_string(settings, "Editor", key, nullptr);
+            if (saved)
+                gdk_rgba_parse(&rgba, saved);
+            g_free(saved);
+            return gtk_color_button_new_with_rgba(&rgba);
+        };
+        auto* text = color_button("TextColor", "theme_text_color", "black");
+        auto* background = color_button("BackgroundColor", "theme_base_color", "white");
+        add_row("Text color", text, 1);
+        add_row("Background color", background, 2);
+
+        auto* image = gtk_file_chooser_button_new("Choose Background Image", GTK_FILE_CHOOSER_ACTION_OPEN);
+        auto* filter = gtk_file_filter_new();
+        gtk_file_filter_set_name(filter, "Images");
+        gtk_file_filter_add_pixbuf_formats(filter);
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(image), filter);
+        auto* saved_image = g_key_file_get_string(settings, "Editor", "BackgroundImage", nullptr);
+        if (saved_image)
+            gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(image), saved_image);
+        g_free(saved_image);
+        add_row("Background image", image, 3);
+        auto* clear = gtk_button_new_with_label("Clear image");
+        gtk_grid_attach(GTK_GRID(grid), clear, 2, 3, 1, 1);
+        g_signal_connect_swapped(clear, "clicked", G_CALLBACK(gtk_file_chooser_unselect_all), image);
+
+        gtk_widget_show_all(grid);
+        while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_APPLY) {
+            auto* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(image));
+            if (filename && !gdk_pixbuf_get_file_info(filename, nullptr, nullptr)) {
+                show_error("Could not open background image", "Choose a readable image file.");
+                g_free(filename);
+                continue;
+            }
+            if (filename)
+                g_key_file_set_string(settings, "Editor", "BackgroundImage", filename);
+            else
+                g_key_file_remove_key(settings, "Editor", "BackgroundImage", nullptr);
+            g_free(filename);
+
+            auto* selected_font = gtk_font_chooser_get_font(chooser);
+            if (selected_font) {
+                g_key_file_set_string(settings, "Editor", "Font", selected_font);
+                g_free(selected_font);
+            }
+            for (const auto& [key, button] : std::array<std::pair<const char*, GtkWidget*>, 2>{{
+                     {"TextColor", text}, {"BackgroundColor", background}}}) {
+                GdkRGBA rgba;
+                gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(button), &rgba);
+                auto* value = gdk_rgba_to_string(&rgba);
+                g_key_file_set_string(settings, "Editor", key, value);
+                g_free(value);
+            }
+            auto* directory = g_path_get_dirname(path.c_str());
+            const bool saved = g_mkdir_with_parents(directory, 0700) == 0 &&
+                               g_key_file_save_to_file(settings, path.c_str(), nullptr);
+            g_free(directory);
+            if (saved) {
+                apply_appearance(settings);
+                break;
+            }
+            show_error("Could not save editor settings", path.c_str());
+        }
+        gtk_widget_destroy(dialog);
+        g_key_file_unref(settings);
     }
 
     std::string choose_file(GtkFileChooserAction action) {
@@ -558,6 +769,7 @@ struct Editor {
         }
         if (!suggestion.empty()) {
             if (modifiers == 0 && event->keyval == GDK_KEY_Escape) {
+                cancel_sentence();
                 set_suggestion({});
                 return TRUE;
             }
@@ -595,12 +807,27 @@ struct Editor {
         cairo_clip(cr);
         int width, height;
         pango_layout_get_pixel_size(layout, &width, &height);
-        if ((!gtk_text_iter_ends_line(&position) && !gtk_text_iter_is_end(&position)) ||
-            x + width > clip_x + visible.width) {
+        const int right = clip_x + visible.width;
+        if (suggestion.find_first_of("\r\n") != std::string::npos ||
+            (!gtk_text_iter_ends_line(&position) && !gtk_text_iter_is_end(&position)) ||
+            x + width > right - gtk_text_view_get_right_margin(text_view)) {
             constexpr int padding = 4;
+            const int available_width = std::max(1, visible.width - 2 * padding);
+            if (width > available_width) {
+                pango_layout_set_width(layout, available_width * PANGO_SCALE);
+                pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+                pango_layout_get_pixel_size(layout, &width, &height);
+            }
+
             x = std::clamp(x, clip_x + padding,
-                           std::max(clip_x + padding, clip_x + visible.width - width - padding));
-            y = y - height - 2 * padding >= clip_y ? y - height - padding : y + caret.height + padding;
+                           std::max(clip_x + padding, right - width - padding));
+            const int above = y - clip_y;
+            const int below = clip_y + visible.height - (y + caret.height);
+            const int preferred_y = above >= height + 2 * padding || above > below
+                ? y - height - padding
+                : y + caret.height + padding;
+            y = std::clamp(preferred_y, clip_y + padding,
+                           std::max(clip_y + padding, clip_y + visible.height - height - padding));
             gtk_style_context_save(style);
             gtk_style_context_add_class(style, GTK_STYLE_CLASS_TOOLTIP);
             gtk_render_background(style, cr, x - padding, y - padding,
@@ -620,12 +847,13 @@ struct Editor {
     }
 };
 
-void activate(GtkApplication* app, gpointer) {
+void activate(GtkApplication* app, gpointer options) {
     if (auto* existing = gtk_application_get_active_window(app)) {
         gtk_window_present(existing);
         return;
     }
     auto* editor = new Editor;
+    editor->show_model_response = options && *static_cast<const gboolean*>(options);
     editor->window = gtk_application_window_new(app);
     g_object_set_data_full(G_OBJECT(editor->window), "editor", editor,
                            [](gpointer data) { delete static_cast<Editor*>(data); });
@@ -640,6 +868,10 @@ void activate(GtkApplication* app, gpointer) {
     auto* open = gtk_button_new_with_label("Open");
     auto* save = gtk_button_new_with_label("Save");
     auto* save_as = gtk_button_new_with_label("Save As");
+    auto* settings = gtk_button_new_with_label("Settings");
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), settings);
+    g_signal_connect(settings, "clicked",
+        G_CALLBACK(+[](GtkButton*, Editor* e) { e->show_settings(); }), editor);
     for (auto* button : {open, save, save_as})
         gtk_header_bar_pack_start(GTK_HEADER_BAR(header), button);
     editor->bold_button = gtk_toggle_button_new_with_label("Bold");
@@ -668,6 +900,12 @@ void activate(GtkApplication* app, gpointer) {
     auto* scroll = gtk_scrolled_window_new(nullptr, nullptr);
     editor->view = gtk_text_view_new();
     auto* view = GTK_TEXT_VIEW(editor->view);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(editor->view),
+        GTK_STYLE_PROVIDER(editor->editor_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    auto* appearance = g_key_file_new();
+    if (g_key_file_load_from_file(appearance, settings_path().c_str(), G_KEY_FILE_NONE, nullptr))
+        editor->apply_appearance(appearance);
+    g_key_file_unref(appearance);
     gtk_text_view_set_wrap_mode(view, GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_left_margin(view, 32);
     gtk_text_view_set_right_margin(view, 32);
@@ -677,7 +915,19 @@ void activate(GtkApplication* app, gpointer) {
     gtk_text_buffer_create_tag(editor->buffer, "bold", "weight", PANGO_WEIGHT_BOLD, nullptr);
     gtk_text_buffer_create_tag(editor->buffer, "italic", "style", PANGO_STYLE_ITALIC, nullptr);
     gtk_container_add(GTK_CONTAINER(scroll), editor->view);
-    gtk_container_add(GTK_CONTAINER(editor->window), scroll);
+    auto* layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_pack_start(GTK_BOX(layout), scroll, TRUE, TRUE, 0);
+    auto* status = gtk_label_new(nullptr);
+    editor->sentence_status = GTK_LABEL(status);
+    gtk_label_set_xalign(editor->sentence_status, 0);
+    gtk_label_set_ellipsize(editor->sentence_status, PANGO_ELLIPSIZE_END);
+    gtk_widget_set_margin_start(status, 12);
+    gtk_widget_set_margin_end(status, 12);
+    gtk_widget_set_margin_top(status, 4);
+    gtk_widget_set_margin_bottom(status, 4);
+    gtk_box_pack_start(GTK_BOX(layout), status, FALSE, FALSE, 0);
+    editor->set_sentence_status("Idle");
+    gtk_container_add(GTK_CONTAINER(editor->window), layout);
 
     g_signal_connect(open, "clicked", G_CALLBACK(+[](GtkButton*, Editor* e) { e->open(); }), editor);
     g_signal_connect(save, "clicked", G_CALLBACK(+[](GtkButton*, Editor* e) { e->save(); }), editor);
@@ -690,6 +940,10 @@ void activate(GtkApplication* app, gpointer) {
         G_CALLBACK(+[](GtkTextBuffer*, Editor* e) { e->begin_action(); }), editor);
     g_signal_connect(editor->buffer, "end-user-action",
         G_CALLBACK(+[](GtkTextBuffer*, Editor* e) { e->end_action(); }), editor);
+    g_signal_connect(editor->buffer, "insert-text",
+        G_CALLBACK(+[](GtkTextBuffer*, GtkTextIter* position, gchar* text, gint bytes, Editor* e) {
+            e->capitalize_after_period(position, text, bytes);
+        }), editor);
     g_signal_connect_after(editor->buffer, "insert-text",
         G_CALLBACK(+[](GtkTextBuffer*, GtkTextIter* end, gchar* text, gint bytes, Editor* e) {
             e->style_insert(end, text, bytes);
@@ -740,7 +994,14 @@ void activate(GtkApplication* app, gpointer) {
 #ifndef STORYFLOW_EDITOR_TEST
 int main(int argc, char** argv) {
     auto* app = gtk_application_new("io.github.djshaji.StoryFlow", static_cast<GApplicationFlags>(0));
-    g_signal_connect(app, "activate", G_CALLBACK(activate), nullptr);
+    gboolean show_model_response = FALSE;
+    const GOptionEntry options[] = {
+        {"show-model-response", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE, &show_model_response,
+         "Print local model requests and responses to the terminal", nullptr},
+        {nullptr, 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE, nullptr, nullptr, nullptr}
+    };
+    g_application_add_main_option_entries(G_APPLICATION(app), options);
+    g_signal_connect(app, "activate", G_CALLBACK(activate), &show_model_response);
     const int result = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
     return result;

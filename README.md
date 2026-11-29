@@ -55,10 +55,11 @@ llama-server -m /path/to/base-model.gguf --host 127.0.0.1 --port 8080
 ./build/storyflow
 ```
 
-At the end of a line, press **Ctrl+Space**. StoryFlow sends up to 4,096
-characters from the current and preceding paragraphs to the loopback server
-and shows the first complete sentence continuation. **Tab** accepts it,
-**Esc** cancels or dismisses it, and **Ctrl+Z** undoes acceptance. Typing or
+At the end of a line, press **Ctrl+Space**. StoryFlow sends the last two
+sentences before the caret, counting an unfinished sentence toward the two
+and keeping at most 4,096 characters. The continuation can span multiple lines.
+**Tab** accepts it, **Esc** cancels or dismisses it,
+and **Ctrl+Z** undoes acceptance. Typing or
 moving the caret cancels an outstanding request. Word and phrase completion
 work on their own when the server is stopped.
 
@@ -68,6 +69,12 @@ with a GTK accelerator string, for example:
 ```sh
 STORYFLOW_LLAMA_PORT=8081 STORYFLOW_SENTENCE_SHORTCUT='<Control><Shift>space' ./build/storyflow
 ```
+
+To see the model output in the terminal, start the editor with
+`./build/storyflow --show-model-response`. StoryFlow prints the request URL and
+JSON payload, which includes the excerpt from your draft. When the request
+finishes, it prints the HTTP status, full response body, and any generated text
+or separate reasoning returned by the server.
 
 ## Persistent writing profiles
 

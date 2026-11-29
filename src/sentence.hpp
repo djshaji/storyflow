@@ -16,7 +16,7 @@ public:
     SentenceClient& operator=(const SentenceClient&) = delete;
 
     void request(unsigned port, const std::string& prompt, GCancellable* cancellable,
-                 Callback callback);
+                 bool show_model_response, Callback callback);
 
 private:
     SoupSession* session_;

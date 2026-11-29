@@ -32,6 +32,7 @@ bool wait_for(const std::function<bool()>& done) {
 }
 
 struct MockServer {
+    const char* response = R"({"content":" dim. The second sentence."})";
     int replies = 0;
     bool received_prompt = false;
 };
@@ -42,12 +43,13 @@ void handle_sentence(SoupServer*, SoupServerMessage* message, const char*,
     auto* bytes = soup_message_body_flatten(soup_server_message_get_request_body(message));
     gsize length = 0;
     const auto* raw = static_cast<const char*>(g_bytes_get_data(bytes, &length));
-    mock->received_prompt = std::string_view(raw, length).find("The lamp was") != std::string::npos;
+    const std::string_view request(raw, length);
+    mock->received_prompt = request.find(R"("prompt":"Mara paused. The lamp was)") != request.npos &&
+                            request.find("\"stop\"") == request.npos;
     g_bytes_unref(bytes);
-    const char response[] = "{\"content\":\" dim. The second sentence.\"}";
     soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
     soup_server_message_set_response(message, "application/json", SOUP_MEMORY_COPY,
-                                     response, sizeof(response) - 1);
+                                     mock->response, std::char_traits<char>::length(mock->response));
     soup_server_message_pause(message);
     using Reply = std::pair<MockServer*, SoupServerMessage*>;
     g_timeout_add_full(G_PRIORITY_DEFAULT, 50, +[](gpointer payload) -> gboolean {
@@ -82,12 +84,18 @@ bool check_sentences(Editor& editor) {
     auto end = editor.cursor();
     gtk_text_buffer_get_end_iter(editor.buffer, &end);
     gtk_text_buffer_place_cursor(editor.buffer, &end);
-    type(editor, "\n\nThe lamp was");
+    type(editor, "\n\nEarlier context. Mara paused. The lamp was");
     const auto before = html(editor);
-    bool passed = press(editor, GDK_KEY_space, GDK_CONTROL_MASK) &&
+    const auto status_is = [&](std::string_view text) {
+        return gtk_label_get_text(editor.sentence_status) == text;
+    };
+    bool passed = status_is("Local AI · Idle") &&
+                  press(editor, GDK_KEY_space, GDK_CONTROL_MASK) &&
+                  status_is("Local AI · Generating…") &&
                   wait_for([&] { return !editor.sentence_request; }) &&
-                  mock.received_prompt && editor.suggestion == " dim." && html(editor) == before &&
-                  press(editor, GDK_KEY_Tab) && html(editor).find("The lamp was dim.") != std::string::npos &&
+                  status_is("Local AI · Suggestion ready") &&
+                  mock.received_prompt && editor.suggestion == " dim. The second sentence." && html(editor) == before &&
+                  press(editor, GDK_KEY_Tab) && html(editor).find("The lamp was dim. The second sentence.") != std::string::npos &&
                   press(editor, GDK_KEY_z, GDK_CONTROL_MASK) && html(editor) == before;
 
     for (int attempt = 0; passed && attempt < 3; ++attempt) {
@@ -107,15 +115,42 @@ bool check_sentences(Editor& editor) {
             passed = press(editor, GDK_KEY_Escape);
         }
         passed = wait_for([&] { return mock.replies > previous_replies; }) &&
-                 passed && !editor.sentence_request && editor.suggestion != " dim.";
+                 passed && !editor.sentence_request && editor.suggestion != " dim. The second sentence." &&
+                 status_is("Local AI · Idle");
         gtk_text_buffer_get_end_iter(editor.buffer, &end);
         gtk_text_buffer_place_cursor(editor.buffer, &end);
     }
+
+    mock.response = R"({"content":"\n dim in the fog  \nA second line"})";
+    passed = passed && press(editor, GDK_KEY_space, GDK_CONTROL_MASK) &&
+             wait_for([&] { return !editor.sentence_request; }) &&
+             editor.suggestion == " dim in the fog  \nA second line" && status_is("Local AI · Suggestion ready") &&
+             press(editor, GDK_KEY_Tab) && html(editor).find("dim in the fog  <br>A second line") != std::string::npos;
+    mock.response = R"({"content":" \n\t "})";
+    passed = passed && press(editor, GDK_KEY_space, GDK_CONTROL_MASK) &&
+             wait_for([&] { return !editor.sentence_request; }) &&
+             editor.suggestion.empty() && status_is("Local AI · The local model returned no text");
 
     editor.cancel_sentence();
     soup_server_disconnect(server);
     g_object_unref(server);
     return passed;
+}
+
+bool check_capitalization(Editor& editor) {
+    type(editor, "\nEnd.  ");
+    const auto before = html(editor);
+    type(editor, "é");
+    if (html(editor).find("End.  É") == std::string::npos ||
+        !press(editor, GDK_KEY_z, GDK_CONTROL_MASK) || html(editor) != before ||
+        !press(editor, GDK_KEY_y, GDK_CONTROL_MASK) ||
+        html(editor).find("End.  É") == std::string::npos)
+        return false;
+
+    type(editor, "\n3.");
+    type(editor, "x");
+    type(editor, " End. lowercase block");
+    return html(editor).find("3.x End. lowercase block") != std::string::npos;
 }
 
 bool check_editor(Editor& editor) {
@@ -218,7 +253,8 @@ int main(int argc, char** argv) {
     activate(app, nullptr);
     auto* window = GTK_WINDOW(gtk_application_get_windows(app)->data);
     auto* editor = static_cast<Editor*>(g_object_get_data(G_OBJECT(window), "editor"));
-    const bool passed = check_editor(*editor) && check_sentences(*editor);
+    const bool passed = check_editor(*editor) && check_sentences(*editor) &&
+                        check_capitalization(*editor);
     if (!passed)
         g_printerr("Editor completion interaction failed\n");
     gtk_widget_destroy(GTK_WIDGET(window));

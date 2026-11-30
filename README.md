@@ -55,9 +55,9 @@ llama-server -m /path/to/base-model.gguf --host 127.0.0.1 --port 8080
 ./build/storyflow
 ```
 
-At the end of a line, press **Ctrl+Space**. StoryFlow sends the last two
-sentences before the caret, counting an unfinished sentence toward the two
-and keeping at most 4,096 characters. The continuation can span multiple lines.
+At the end of a line, press **Ctrl+Space**. StoryFlow uses the local server's tokenizer and
+active context size to fit as much text before the caret as possible, keeping the
+most recent text and reserving 64 tokens for the continuation. The continuation can span multiple lines.
 **Tab** accepts it, **Esc** cancels or dismisses it,
 and **Ctrl+Z** undoes acceptance. Typing or
 moving the caret cancels an outstanding request. Word and phrase completion
@@ -83,8 +83,10 @@ API key and model. The default is `gpt-4.1-mini`. You can leave the key field
 blank to use the `OPENAI_API_KEY` environment variable. An entered key is saved
 in the user-private StoryFlow settings file as plain text.
 
-Press **Ctrl+Space** at the end of a line to send the recent draft excerpt to
-OpenAI. API usage is billed by OpenAI. Select **Local llama.cpp** in Settings
+Press **Ctrl+Space** at the end of a line to send the draft before the caret to
+OpenAI. If the selected model rejects the input for exceeding its context window,
+StoryFlow trims the oldest text and retries. The request reserves 128 tokens for
+the continuation. API usage is billed by OpenAI. Select **Local llama.cpp** in Settings
 to run sentence completion locally. Word and phrase suggestions work offline
 with either setting.
 

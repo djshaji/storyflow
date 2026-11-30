@@ -1,6 +1,8 @@
 #define STORYFLOW_EDITOR_TEST
 #include "../src/main.cpp"
 
+#include <json-glib/json-glib.h>
+
 namespace {
 bool press(Editor& editor, guint key, guint modifiers = 0) {
     GdkEventKey event{};
@@ -35,17 +37,45 @@ struct MockServer {
     const char* response = R"({"content":" dim. The second sentence."})";
     int replies = 0;
     bool received_prompt = false;
+    bool small_context = false;
 };
 
-void handle_sentence(SoupServer*, SoupServerMessage* message, const char*,
+void handle_sentence(SoupServer*, SoupServerMessage* message, const char* path,
                      GHashTable*, gpointer data) {
     auto* mock = static_cast<MockServer*>(data);
+    if (g_str_equal(path, "/props")) {
+        const std::string response = mock->small_context
+            ? R"({"default_generation_settings":{"n_ctx":89}})"
+            : R"({"default_generation_settings":{"n_ctx":4096}})";
+        soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
+        soup_server_message_set_response(message, "application/json", SOUP_MEMORY_COPY,
+                                         response.data(), response.size());
+        return;
+    }
     auto* bytes = soup_message_body_flatten(soup_server_message_get_request_body(message));
     gsize length = 0;
     const auto* raw = static_cast<const char*>(g_bytes_get_data(bytes, &length));
     const std::string_view request(raw, length);
-    mock->received_prompt = request.find(R"("prompt":"Mara paused. The lamp was)") != request.npos &&
-                            request.find("\"stop\"") == request.npos;
+    if (g_str_equal(path, "/tokenize")) {
+        auto* parser = json_parser_new();
+        json_parser_load_from_data(parser, raw, length, nullptr);
+        auto* object = json_node_get_object(json_parser_get_root(parser));
+        const auto count = g_utf8_strlen(json_object_get_string_member(object, "content"), -1);
+        std::string response = R"({"tokens":[)";
+        for (glong i = 0; i < count; ++i)
+            response += i == 0 ? "1" : ",1";
+        response += "]}";
+        g_object_unref(parser);
+        g_bytes_unref(bytes);
+        soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
+        soup_server_message_set_response(message, "application/json", SOUP_MEMORY_COPY,
+                                         response.data(), response.size());
+        return;
+    }
+    mock->received_prompt = request.find(mock->small_context
+        ? R"("prompt":"Mara paused. The lamp was")"
+        : "Earlier context. Mara paused. The lamp was") != request.npos &&
+        request.find("\"stop\"") == request.npos;
     g_bytes_unref(bytes);
     soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
     soup_server_message_set_response(message, "application/json", SOUP_MEMORY_COPY,
@@ -80,7 +110,7 @@ bool check_sentences(Editor& editor) {
     auto* uris = soup_server_get_uris(server);
     editor.sentence_port = g_uri_get_port(static_cast<GUri*>(uris->data));
     g_slist_free_full(uris, +[](gpointer uri) { g_uri_unref(static_cast<GUri*>(uri)); });
-    soup_server_add_handler(server, "/completion", handle_sentence, &mock, nullptr);
+    soup_server_add_handler(server, nullptr, handle_sentence, &mock, nullptr);
     auto end = editor.cursor();
     gtk_text_buffer_get_end_iter(editor.buffer, &end);
     gtk_text_buffer_place_cursor(editor.buffer, &end);
@@ -97,6 +127,12 @@ bool check_sentences(Editor& editor) {
                   mock.received_prompt && editor.suggestion == " dim. The second sentence." && html(editor) == before &&
                   press(editor, GDK_KEY_Tab) && html(editor).find("The lamp was dim. The second sentence.") != std::string::npos &&
                   press(editor, GDK_KEY_z, GDK_CONTROL_MASK) && html(editor) == before;
+
+    mock.small_context = true;
+    mock.received_prompt = false;
+    passed = passed && press(editor, GDK_KEY_space, GDK_CONTROL_MASK) &&
+             wait_for([&] { return !editor.sentence_request; }) && mock.received_prompt;
+    mock.small_context = false;
 
     for (int attempt = 0; passed && attempt < 3; ++attempt) {
         const auto previous_replies = mock.replies;

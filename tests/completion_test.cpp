@@ -137,6 +137,24 @@ bool check_sentences(Editor& editor) {
     return passed;
 }
 
+bool check_openai_settings(Editor& editor) {
+    auto* settings = g_key_file_new();
+    g_key_file_set_string(settings, "SentenceCompletion", "Provider", "OpenAI");
+    g_key_file_set_string(settings, "SentenceCompletion", "Model", "custom-model");
+    editor.load_sentence_settings(settings);
+    const bool passed = editor.use_openai && editor.openai.model == "custom-model" &&
+                        editor.openai.api_key.empty() &&
+                        press(editor, GDK_KEY_space, GDK_CONTROL_MASK) &&
+                        !editor.sentence_request && editor.suggestion.empty() &&
+                        std::string_view(gtk_label_get_text(editor.sentence_status)) ==
+                            "OpenAI · Add an API key in Settings";
+    g_key_file_set_string(settings, "SentenceCompletion", "Provider", "Local");
+    editor.load_sentence_settings(settings);
+    editor.cancel_sentence();
+    g_key_file_unref(settings);
+    return passed && !editor.use_openai;
+}
+
 bool check_capitalization(Editor& editor) {
     type(editor, "\nEnd.  ");
     const auto before = html(editor);
@@ -225,6 +243,7 @@ bool check_editor(Editor& editor) {
 }
 
 int main(int argc, char** argv) {
+    g_unsetenv("OPENAI_API_KEY");
     gtk_init(&argc, &argv);
     const WordCompleter predictor{"whisper 3\nwhispered 12\nwhistle 8\n"};
     if (!predictor.suffix("wh", "", "").empty() ||
@@ -254,7 +273,7 @@ int main(int argc, char** argv) {
     auto* window = GTK_WINDOW(gtk_application_get_windows(app)->data);
     auto* editor = static_cast<Editor*>(g_object_get_data(G_OBJECT(window), "editor"));
     const bool passed = check_editor(*editor) && check_sentences(*editor) &&
-                        check_capitalization(*editor);
+                        check_openai_settings(*editor) && check_capitalization(*editor);
     if (!passed)
         g_printerr("Editor completion interaction failed\n");
     gtk_widget_destroy(GTK_WIDGET(window));

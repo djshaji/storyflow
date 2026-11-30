@@ -76,6 +76,15 @@ JSON payload, which includes the excerpt from your draft. When the request
 finishes, it prints the HTTP status, full response body, and any generated text
 or separate reasoning returned by the server.
 
+## Automatic AI completion
+
+In **Settings**, enable **Suggest after a typing pause**. At the end of a line,
+StoryFlow requests a suggestion from the selected sentence provider after 1.2
+seconds without typing. Typing again dismisses an AI suggestion, cancels pending
+work, and restarts the delay. **Ctrl+Space** still requests a suggestion
+immediately, and **Esc** cancels or dismisses it. With OpenAI selected, automatic
+requests send draft context to OpenAI and count toward API usage.
+
 ## OpenAI sentence completion
 
 Open **Settings**, set **Sentence completion** to **OpenAI**, and enter your

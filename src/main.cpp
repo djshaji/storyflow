@@ -18,6 +18,8 @@
 
 namespace {
 
+constexpr guint sentence_idle_delay_ms = 1200;
+
 bool continues_word(gunichar character) {
     return g_unichar_isalpha(character) || g_unichar_ismark(character);
 }
@@ -75,6 +77,9 @@ struct Editor {
     bool use_openai = false;
     OpenAISettings openai;
     bool show_model_response = false;
+    bool automatic_sentence = false;
+    bool edited_text = false;
+    guint sentence_timer = 0;
     GCancellable* sentence_request = nullptr;
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
     std::uint64_t sentence_generation = 0;
@@ -114,6 +119,7 @@ struct Editor {
     ~Editor() {
         g_object_unref(editor_css);
         lifetime.reset();
+        g_clear_handle_id(&sentence_timer, g_source_remove);
         if (sentence_request)
             g_cancellable_cancel(sentence_request);
         g_clear_object(&sentence_request);
@@ -125,16 +131,33 @@ struct Editor {
     }
 
     void cancel_sentence() {
+        g_clear_handle_id(&sentence_timer, g_source_remove);
         ++sentence_generation;
         if (sentence_request)
             g_cancellable_cancel(sentence_request);
         g_clear_object(&sentence_request);
         set_sentence_status("Idle");
+        if (sentence_suggestion)
+            set_suggestion({});
     }
 
-    void request_sentence() {
+    void schedule_sentence() {
+        const auto position = cursor();
+        if (!automatic_sentence || gtk_text_buffer_get_has_selection(buffer) ||
+            !gtk_text_iter_ends_line(&position))
+            return;
+        sentence_timer = g_timeout_add(sentence_idle_delay_ms, +[](gpointer data) -> gboolean {
+            auto* editor = static_cast<Editor*>(data);
+            editor->sentence_timer = 0;
+            editor->request_sentence(true);
+            return G_SOURCE_REMOVE;
+        }, this);
+    }
+
+    void request_sentence(bool automatic = false) {
         cancel_sentence();
-        set_suggestion({});
+        if (!automatic)
+            set_suggestion({});
         auto end = cursor();
         if (gtk_text_buffer_get_has_selection(buffer) || !gtk_text_iter_ends_line(&end)) {
             set_sentence_status("Place the caret at the end of a line");
@@ -164,7 +187,7 @@ struct Editor {
         const auto generation = sentence_generation;
         set_sentence_status("Generating…");
         sentence_client.request(sentence_port, prompt, sentence_request, show_model_response,
-            [this, alive = std::weak_ptr<int>(lifetime), generation, after_space]
+            [this, alive = std::weak_ptr<int>(lifetime), generation, after_space, automatic]
             (std::string sentence, const std::string& error) {
                 if (alive.expired() || generation != sentence_generation)
                     return;
@@ -175,7 +198,8 @@ struct Editor {
                     g_unichar_isalnum(g_utf8_get_char(sentence.c_str())))
                     sentence.insert(0, 1, ' ');
                 set_sentence_status(error.empty() ? "Suggestion ready" : error.c_str());
-                set_suggestion(std::move(sentence), error.empty());
+                if (error.empty() || !automatic)
+                    set_suggestion(std::move(sentence), error.empty());
             }, use_openai ? &settings : nullptr);
     }
 
@@ -332,6 +356,7 @@ struct Editor {
         if (!restoring) {
             cancel_sentence();
             in_action = true;
+            edited_text = false;
             pending_snapshot = snapshot();
         }
     }
@@ -348,6 +373,8 @@ struct Editor {
         update_title();
         sync_buttons();
         predict();
+        if (edited_text)
+            schedule_sentence();
     }
 
     void restore(std::vector<Snapshot>& from, std::vector<Snapshot>& to) {
@@ -542,6 +569,7 @@ struct Editor {
     }
 
     void load_sentence_settings(GKeyFile* settings) {
+        automatic_sentence = g_key_file_get_boolean(settings, "SentenceCompletion", "Automatic", nullptr);
         auto* provider = g_key_file_get_string(settings, "SentenceCompletion", "Provider", nullptr);
         use_openai = g_strcmp0(provider, "OpenAI") == 0;
         g_free(provider);
@@ -639,6 +667,10 @@ struct Editor {
         gtk_label_set_xalign(GTK_LABEL(notice), 0);
         gtk_grid_attach(GTK_GRID(grid), notice, 0, 7, 3, 1);
 
+        auto* automatic = gtk_check_button_new_with_label("Suggest after a typing pause");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(automatic), automatic_sentence);
+        add_row("Automatic AI completion", automatic, 8);
+
         gtk_widget_show_all(grid);
         while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_APPLY) {
             const bool cloud = gtk_combo_box_get_active(GTK_COMBO_BOX(provider)) == 1;
@@ -683,6 +715,8 @@ struct Editor {
                 g_key_file_set_string(settings, "Editor", key, value);
                 g_free(value);
             }
+            g_key_file_set_boolean(settings, "SentenceCompletion", "Automatic",
+                gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(automatic)));
             g_key_file_set_string(settings, "SentenceCompletion", "Provider", cloud ? "OpenAI" : "Local");
             g_key_file_set_string(settings, "SentenceCompletion", "Model", model_value.c_str());
             if (key_value.empty())
@@ -705,8 +739,6 @@ struct Editor {
                 apply_appearance(settings);
                 load_sentence_settings(settings);
                 cancel_sentence();
-                if (sentence_suggestion)
-                    set_suggestion({});
                 break;
             }
             show_error("Could not save editor settings", path.c_str());
@@ -824,7 +856,8 @@ struct Editor {
             request_sentence();
             return TRUE;
         }
-        if (modifiers == 0 && event->keyval == GDK_KEY_Escape && sentence_request) {
+        if (modifiers == 0 && event->keyval == GDK_KEY_Escape &&
+            (sentence_request || sentence_timer)) {
             cancel_sentence();
             return TRUE;
         }
@@ -1021,6 +1054,15 @@ void activate(GtkApplication* app, gpointer options) {
         G_CALLBACK(+[](GtkTextBuffer*, Editor* e) { e->begin_action(); }), editor);
     g_signal_connect(editor->buffer, "end-user-action",
         G_CALLBACK(+[](GtkTextBuffer*, Editor* e) { e->end_action(); }), editor);
+    g_signal_connect(editor->buffer, "changed",
+        G_CALLBACK(+[](GtkTextBuffer*, Editor* e) {
+            if (e->restoring)
+                return;
+            if (e->in_action)
+                e->edited_text |= !e->accepting_suggestion;
+            else
+                e->cancel_sentence();
+        }), editor);
     g_signal_connect(editor->buffer, "insert-text",
         G_CALLBACK(+[](GtkTextBuffer*, GtkTextIter* position, gchar* text, gint bytes, Editor* e) {
             e->capitalize_after_period(position, text, bytes);
@@ -1044,6 +1086,16 @@ void activate(GtkApplication* app, gpointer options) {
             e->set_suggestion({});
             e->sync_buttons();
         }), editor);
+    g_signal_connect(editor->view, "focus-out-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEventFocus*, Editor* e) -> gboolean {
+            e->cancel_sentence();
+            return FALSE;
+        }), editor);
+    g_signal_connect(editor->view, "preedit-changed",
+        G_CALLBACK(+[](GtkTextView*, const gchar* preedit, Editor* e) {
+            if (*preedit)
+                e->cancel_sentence();
+        }), editor);
     g_signal_connect(editor->view, "key-press-event",
         G_CALLBACK(+[](GtkWidget*, GdkEventKey* event, Editor* e) -> gboolean {
             return e->key_press(event);
@@ -1061,6 +1113,7 @@ void activate(GtkApplication* app, gpointer options) {
     g_signal_connect(editor->window, "destroy",
         G_CALLBACK(+[](GtkWidget*, Editor* e) {
             e->lifetime.reset();
+            g_clear_handle_id(&e->sentence_timer, g_source_remove);
             if (e->sentence_request)
                 g_cancellable_cancel(e->sentence_request);
         }), editor);

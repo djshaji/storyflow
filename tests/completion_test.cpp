@@ -167,6 +167,31 @@ bool check_sentences(Editor& editor) {
              wait_for([&] { return !editor.sentence_request; }) &&
              editor.suggestion.empty() && status_is("Local AI · The local model returned no text");
 
+    auto* settings = g_key_file_new();
+    g_key_file_set_boolean(settings, "SentenceCompletion", "Automatic", TRUE);
+    editor.load_sentence_settings(settings);
+    g_key_file_unref(settings);
+    mock.response = R"({"content":" and went quiet."})";
+    if (passed) {
+        type(editor, " ");
+        passed = editor.sentence_timer && !editor.sentence_request &&
+                 wait_for([&] { return editor.sentence_suggestion; }) &&
+                 !editor.sentence_timer && !editor.sentence_request &&
+                 editor.suggestion == "and went quiet.";
+    }
+    if (passed) {
+        type(editor, "M");
+        passed = !editor.sentence_suggestion && editor.sentence_timer &&
+                 wait_for([&] { return editor.sentence_request; });
+    }
+    if (passed) {
+        type(editor, "a");
+        passed = !editor.sentence_suggestion && !editor.sentence_request &&
+                 editor.sentence_timer && press(editor, GDK_KEY_Escape) &&
+                 !editor.sentence_timer;
+    }
+    editor.automatic_sentence = false;
+
     editor.cancel_sentence();
     soup_server_disconnect(server);
     g_object_unref(server);

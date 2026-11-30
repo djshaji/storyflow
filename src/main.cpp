@@ -140,12 +140,8 @@ struct Editor {
             set_sentence_status("Place the caret at the end of a line");
             return;
         }
-        auto start = end;
-        gtk_text_iter_backward_sentence_starts(&start, 2);
-        auto limit = end;
-        gtk_text_iter_backward_chars(&limit, 4096);
-        if (gtk_text_iter_compare(&start, &limit) < 0)
-            start = limit;
+        GtkTextIter start;
+        gtk_text_buffer_get_start_iter(buffer, &start);
         gchar* raw = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
         std::string prompt(raw);
         g_free(raw);
@@ -638,7 +634,7 @@ struct Editor {
         add_row("OpenAI API key", key, 6);
 
         auto* notice = gtk_label_new(
-            "When OpenAI is selected, sentence completion sends recent draft text to OpenAI.");
+            "When OpenAI is selected, sentence completion can send all draft text before the caret to OpenAI.");
         gtk_label_set_line_wrap(GTK_LABEL(notice), TRUE);
         gtk_label_set_xalign(GTK_LABEL(notice), 0);
         gtk_grid_attach(GTK_GRID(grid), notice, 0, 7, 3, 1);

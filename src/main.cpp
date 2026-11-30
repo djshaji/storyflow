@@ -72,6 +72,8 @@ struct Editor {
     std::string suggestion;
     bool sentence_suggestion = false;
     SentenceClient sentence_client;
+    bool use_openai = false;
+    OpenAISettings openai;
     bool show_model_response = false;
     GCancellable* sentence_request = nullptr;
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
@@ -118,7 +120,7 @@ struct Editor {
     }
 
     void set_sentence_status(const char* status) {
-        const auto text = std::string("Local AI · ") + status;
+        const auto text = std::string(use_openai ? "OpenAI · " : "Local AI · ") + status;
         gtk_label_set_text(sentence_status, text.c_str());
     }
 
@@ -154,6 +156,14 @@ struct Editor {
         auto previous = end;
         const bool after_space = gtk_text_iter_backward_char(&previous) &&
                                  g_unichar_isspace(gtk_text_iter_get_char(&previous));
+        const char* env_key = g_getenv("OPENAI_API_KEY");
+        auto settings = openai;
+        if (settings.api_key.empty() && env_key)
+            settings.api_key = env_key;
+        if (use_openai && settings.api_key.empty()) {
+            set_sentence_status("Add an API key in Settings");
+            return;
+        }
         sentence_request = g_cancellable_new();
         const auto generation = sentence_generation;
         set_sentence_status("Generating…");
@@ -165,9 +175,12 @@ struct Editor {
                 g_clear_object(&sentence_request);
                 if (after_space && !sentence.empty())
                     sentence.erase(0, sentence.find_first_not_of(" \t"));
+                if (use_openai && !after_space && !sentence.empty() &&
+                    g_unichar_isalnum(g_utf8_get_char(sentence.c_str())))
+                    sentence.insert(0, 1, ' ');
                 set_sentence_status(error.empty() ? "Suggestion ready" : error.c_str());
                 set_suggestion(std::move(sentence), error.empty());
-            });
+            }, use_openai ? &settings : nullptr);
     }
 
     void load_profile() {
@@ -532,6 +545,19 @@ struct Editor {
         gtk_css_provider_load_from_data(editor_css, css.c_str(), -1, nullptr);
     }
 
+    void load_sentence_settings(GKeyFile* settings) {
+        auto* provider = g_key_file_get_string(settings, "SentenceCompletion", "Provider", nullptr);
+        use_openai = g_strcmp0(provider, "OpenAI") == 0;
+        g_free(provider);
+        auto* model = g_key_file_get_string(settings, "SentenceCompletion", "Model", nullptr);
+        if (model && *model)
+            openai.model = model;
+        g_free(model);
+        auto* key = g_key_file_get_string(settings, "SentenceCompletion", "APIKey", nullptr);
+        openai.api_key = key ? key : "";
+        g_free(key);
+    }
+
     void show_settings() {
         const auto path = settings_path();
         auto* settings = g_key_file_new();
@@ -595,8 +621,47 @@ struct Editor {
         gtk_grid_attach(GTK_GRID(grid), clear, 2, 3, 1, 1);
         g_signal_connect_swapped(clear, "clicked", G_CALLBACK(gtk_file_chooser_unselect_all), image);
 
+        auto* provider = gtk_combo_box_text_new();
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(provider), "Local llama.cpp");
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(provider), "OpenAI");
+        gtk_combo_box_set_active(GTK_COMBO_BOX(provider), use_openai ? 1 : 0);
+        add_row("Sentence completion", provider, 4);
+
+        auto* model = gtk_entry_new();
+        gtk_entry_set_text(GTK_ENTRY(model), openai.model.c_str());
+        add_row("OpenAI model", model, 5);
+        auto* key = gtk_entry_new();
+        gtk_entry_set_visibility(GTK_ENTRY(key), FALSE);
+        gtk_entry_set_input_purpose(GTK_ENTRY(key), GTK_INPUT_PURPOSE_PASSWORD);
+        gtk_entry_set_text(GTK_ENTRY(key), openai.api_key.c_str());
+        gtk_entry_set_placeholder_text(GTK_ENTRY(key), "Uses OPENAI_API_KEY if blank");
+        add_row("OpenAI API key", key, 6);
+
+        auto* notice = gtk_label_new(
+            "When OpenAI is selected, sentence completion sends recent draft text to OpenAI.");
+        gtk_label_set_line_wrap(GTK_LABEL(notice), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(notice), 0);
+        gtk_grid_attach(GTK_GRID(grid), notice, 0, 7, 3, 1);
+
         gtk_widget_show_all(grid);
         while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_APPLY) {
+            const bool cloud = gtk_combo_box_get_active(GTK_COMBO_BOX(provider)) == 1;
+            auto* model_text = g_strdup(gtk_entry_get_text(GTK_ENTRY(model)));
+            auto* key_text = g_strdup(gtk_entry_get_text(GTK_ENTRY(key)));
+            const std::string model_value = g_strstrip(model_text);
+            const std::string key_value = g_strstrip(key_text);
+            g_free(model_text);
+            g_free(key_text);
+            if (cloud && model_value.empty()) {
+                show_error("OpenAI model required", "Enter a model name to use OpenAI.");
+                continue;
+            }
+            if (!std::all_of(key_value.begin(), key_value.end(), [](unsigned char character) {
+                    return character > 32 && character < 127;
+                })) {
+                show_error("Invalid OpenAI API key", "Paste the API key without spaces.");
+                continue;
+            }
             auto* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(image));
             if (filename && !gdk_pixbuf_get_file_info(filename, nullptr, nullptr)) {
                 show_error("Could not open background image", "Choose a readable image file.");
@@ -622,12 +687,30 @@ struct Editor {
                 g_key_file_set_string(settings, "Editor", key, value);
                 g_free(value);
             }
+            g_key_file_set_string(settings, "SentenceCompletion", "Provider", cloud ? "OpenAI" : "Local");
+            g_key_file_set_string(settings, "SentenceCompletion", "Model", model_value.c_str());
+            if (key_value.empty())
+                g_key_file_remove_key(settings, "SentenceCompletion", "APIKey", nullptr);
+            else
+                g_key_file_set_string(settings, "SentenceCompletion", "APIKey", key_value.c_str());
+
             auto* directory = g_path_get_dirname(path.c_str());
-            const bool saved = g_mkdir_with_parents(directory, 0700) == 0 &&
-                               g_key_file_save_to_file(settings, path.c_str(), nullptr);
+            const bool directory_ready = g_mkdir_with_parents(directory, 0700) == 0;
             g_free(directory);
+            gsize length = 0;
+            auto* data = g_key_file_to_data(settings, &length, nullptr);
+            auto* file = g_file_new_for_path(path.c_str());
+            const bool saved = directory_ready && g_file_replace_contents(file, data, length,
+                nullptr, FALSE, static_cast<GFileCreateFlags>(G_FILE_CREATE_PRIVATE |
+                    G_FILE_CREATE_REPLACE_DESTINATION), nullptr, nullptr, nullptr);
+            g_object_unref(file);
+            g_free(data);
             if (saved) {
                 apply_appearance(settings);
+                load_sentence_settings(settings);
+                cancel_sentence();
+                if (sentence_suggestion)
+                    set_suggestion({});
                 break;
             }
             show_error("Could not save editor settings", path.c_str());
@@ -903,8 +986,10 @@ void activate(GtkApplication* app, gpointer options) {
     gtk_style_context_add_provider(gtk_widget_get_style_context(editor->view),
         GTK_STYLE_PROVIDER(editor->editor_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     auto* appearance = g_key_file_new();
-    if (g_key_file_load_from_file(appearance, settings_path().c_str(), G_KEY_FILE_NONE, nullptr))
+    if (g_key_file_load_from_file(appearance, settings_path().c_str(), G_KEY_FILE_NONE, nullptr)) {
         editor->apply_appearance(appearance);
+        editor->load_sentence_settings(appearance);
+    }
     g_key_file_unref(appearance);
     gtk_text_view_set_wrap_mode(view, GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_left_margin(view, 32);

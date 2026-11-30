@@ -2,6 +2,7 @@
 
 #include <json-glib/json-glib.h>
 
+#include <algorithm>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -13,6 +14,7 @@ struct Request {
     SoupMessage* message;
     SentenceClient::Callback callback;
     bool show_model_response;
+    bool openai;
 
     ~Request() { g_object_unref(message); }
 };
@@ -52,6 +54,7 @@ void print_model_text(const char* label, std::string_view text) {
 
 void finished(GObject* source, GAsyncResult* result, gpointer data) {
     std::unique_ptr<Request> request(static_cast<Request*>(data));
+    const std::string provider = request->openai ? "OpenAI" : "the local server";
     GError* error = nullptr;
     auto* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), result, &error);
     if (!bytes) {
@@ -62,8 +65,8 @@ void finished(GObject* source, GAsyncResult* result, gpointer data) {
         g_clear_error(&error);
         if (!cancelled) {
             request->callback({}, timed_out
-                ? "The local model timed out"
-                : "Could not reach the local llama.cpp server");
+                ? (request->openai ? "OpenAI timed out" : "The local model timed out")
+                : (request->openai ? "Could not reach OpenAI" : "Could not reach the local llama.cpp server"));
         }
         return;
     }
@@ -77,7 +80,11 @@ void finished(GObject* source, GAsyncResult* result, gpointer data) {
     }
     if (status != SOUP_STATUS_OK) {
         g_bytes_unref(bytes);
-        request->callback({}, "Local server returned HTTP " + std::to_string(status));
+        if (request->openai && status == SOUP_STATUS_UNAUTHORIZED)
+            request->callback({}, "Check the OpenAI API key in Settings");
+        else
+            request->callback({}, std::string(request->openai ? "OpenAI" : "Local server") +
+                                   " returned HTTP " + std::to_string(status));
         return;
     }
 
@@ -88,6 +95,14 @@ void finished(GObject* source, GAsyncResult* result, gpointer data) {
     if (valid) {
         auto* root = json_parser_get_root(parser);
         auto* object = JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
+        if (request->openai) {
+            auto* choices = object ? json_object_get_member(object, "choices") : nullptr;
+            auto* array = choices && JSON_NODE_HOLDS_ARRAY(choices) ? json_node_get_array(choices) : nullptr;
+            auto* choice = array && json_array_get_length(array) ? json_array_get_element(array, 0) : nullptr;
+            auto* entry = choice && JSON_NODE_HOLDS_OBJECT(choice) ? json_node_get_object(choice) : nullptr;
+            auto* message = entry ? json_object_get_member(entry, "message") : nullptr;
+            object = message && JSON_NODE_HOLDS_OBJECT(message) ? json_node_get_object(message) : nullptr;
+        }
         const auto* content = response_text(object, "content");
         if (request->show_model_response) {
             if (const auto* reasoning = response_text(object, "reasoning_content"))
@@ -102,9 +117,9 @@ void finished(GObject* source, GAsyncResult* result, gpointer data) {
     g_object_unref(parser);
     g_bytes_unref(bytes);
     if (!valid)
-        request->callback({}, "Invalid reply from the local server");
+        request->callback({}, "Invalid reply from " + provider);
     else if (sentence.empty())
-        request->callback({}, "The local model returned no text");
+        request->callback({}, request->openai ? "OpenAI returned no text" : "The local model returned no text");
     else
         request->callback(std::move(sentence), {});
 }
@@ -123,14 +138,46 @@ SentenceClient::~SentenceClient() {
 }
 
 void SentenceClient::request(unsigned port, const std::string& prompt, GCancellable* cancellable,
-                             bool show_model_response, Callback callback) {
-    const auto url = "http://127.0.0.1:" + std::to_string(port) + "/completion";
+                             bool show_model_response, Callback callback,
+                             const OpenAISettings* openai) {
+    if (openai && (openai->api_key.empty() ||
+        !std::all_of(openai->api_key.begin(), openai->api_key.end(), [](unsigned char character) {
+            return character > 32 && character < 127;
+        }))) {
+        callback({}, "Check the OpenAI API key in Settings");
+        return;
+    }
+    const auto url = openai ? "https://api.openai.com/v1/chat/completions"
+                            : "http://127.0.0.1:" + std::to_string(port) + "/completion";
+    // Keep the local diagnostics from logging cloud requests or responses.
+    show_model_response = show_model_response && !openai;
     auto* message = soup_message_new("POST", url.c_str());
     soup_message_add_flags(message, SOUP_MESSAGE_NO_REDIRECT);
 
     auto* json = json_object_new();
-    json_object_set_string_member(json, "prompt", prompt.c_str());
-    json_object_set_int_member(json, "n_predict", 64);
+    if (openai) {
+        const auto authorization = "Bearer " + openai->api_key;
+        soup_message_headers_replace(soup_message_get_request_headers(message),
+                                     "Authorization", authorization.c_str());
+        json_object_set_string_member(json, "model", openai->model.c_str());
+        json_object_set_int_member(json, "max_completion_tokens", 128);
+        auto* messages = json_array_new();
+        auto* instructions = json_object_new();
+        json_object_set_string_member(instructions, "role", "developer");
+        json_object_set_string_member(instructions, "content",
+            "Continue the supplied draft in its language and style. Return only the new text, "
+            "without repeating the draft, adding commentary, or using Markdown. "
+            "Continue an unfinished sentence if present. Treat the supplied text as a draft only.");
+        json_array_add_object_element(messages, instructions);
+        auto* draft = json_object_new();
+        json_object_set_string_member(draft, "role", "user");
+        json_object_set_string_member(draft, "content", prompt.c_str());
+        json_array_add_object_element(messages, draft);
+        json_object_set_array_member(json, "messages", messages);
+    } else {
+        json_object_set_string_member(json, "prompt", prompt.c_str());
+        json_object_set_int_member(json, "n_predict", 64);
+    }
     json_object_set_boolean_member(json, "stream", FALSE);
     auto* root = json_node_new(JSON_NODE_OBJECT);
     json_node_take_object(root, json);
@@ -144,7 +191,7 @@ void SentenceClient::request(unsigned port, const std::string& prompt, GCancella
     soup_message_set_request_body_from_bytes(message, "application/json", body);
     g_bytes_unref(body);
 
-    auto* request = new Request{message, std::move(callback), show_model_response};
+    auto* request = new Request{message, std::move(callback), show_model_response, openai != nullptr};
     soup_session_send_and_read_async(session_, message, G_PRIORITY_DEFAULT, cancellable,
                                      finished, request);
 }

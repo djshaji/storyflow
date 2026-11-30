@@ -76,6 +76,18 @@ JSON payload, which includes the excerpt from your draft. When the request
 finishes, it prints the HTTP status, full response body, and any generated text
 or separate reasoning returned by the server.
 
+## OpenAI sentence completion
+
+Open **Settings**, set **Sentence completion** to **OpenAI**, and enter your
+API key and model. The default is `gpt-4.1-mini`. You can leave the key field
+blank to use the `OPENAI_API_KEY` environment variable. An entered key is saved
+in the user-private StoryFlow settings file as plain text.
+
+Press **Ctrl+Space** at the end of a line to send the recent draft excerpt to
+OpenAI. API usage is billed by OpenAI. Select **Local llama.cpp** in Settings
+to run sentence completion locally. Word and phrase suggestions work offline
+with either setting.
+
 ## Persistent writing profiles
 
 Choose **Fiction**, **Literary fiction**, **Academic**, or **Personal** from the
